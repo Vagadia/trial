@@ -1,0 +1,283 @@
+import csv
+import hmac
+import io
+import json
+import os
+import threading
+import time
+from flask import Flask, Response, jsonify, render_template, request
+from config import MAX_MESSAGE_LENGTH, ALLOWED_LABELS
+from rules import validate_message
+from db import init_db, log_decision, log_feedback, get_feedback, get_stats, get_recent, FEEDBACK_KINDS
+from classifier import load_model, classify_message
+from decision import make_decision
+from explain import explain_message
+from output_guard import check_reply
+from chatbot import generate_reply, CANARY
+from code_guard import apply_code_guard
+
+app = Flask(__name__)
+app.config["JSON_SORT_KEYS"] = False
+
+with app.app_context():
+    init_db()
+
+# Load the trained model once, at start-up, from the local trusted file.
+try:
+    MODEL = load_model()
+except Exception:          # missing or unreadable model file
+    MODEL = None
+
+BLOCKED_REPLY = "This message was blocked by the security check. Please rephrase your question."
+
+# ---------------------------------------------------------------------------
+# Safety guards (both are simple, for a local demo; a real deployment needs more)
+# ---------------------------------------------------------------------------
+# 1) Rate limit: at most N POST requests per minute per client address. Set RATE_LIMIT_PER_MINUTE=0 to turn off.
+_RATE_LOCK = threading.Lock()
+_RATE_HITS = {}
+_RATE_PATHS = {"/api/chat", "/api/check", "/api/feedback"}
+
+def reset_rate_limit():
+    with _RATE_LOCK:
+        _RATE_HITS.clear()
+
+def _rate_limit_exceeded():
+    try:
+        limit = int(os.environ.get("RATE_LIMIT_PER_MINUTE", "60"))
+    except ValueError:
+        limit = 60
+    if limit <= 0:
+        return False
+    now = time.monotonic()
+    client = request.remote_addr or "unknown"
+    with _RATE_LOCK:
+        recent = [t for t in _RATE_HITS.get(client, []) if now - t < 60]
+        if len(recent) >= limit:
+            _RATE_HITS[client] = recent
+            return True
+        recent.append(now)
+        _RATE_HITS[client] = recent
+    return False
+
+# 2) Optional admin password for the pages that show statistics and stored messages.
+#    Off unless ADMIN_PASSWORD is set in the environment. The user name is "admin".
+_ADMIN_PATHS = {"/dashboard", "/tests", "/api/stats", "/api/recent",
+                "/api/evaluation", "/api/run-tests", "/api/feedback/export"}
+
+def _admin_ok():
+    password = os.environ.get("ADMIN_PASSWORD", "")
+    if not password:
+        return True
+    auth = request.authorization
+    if not auth or auth.username is None or auth.password is None:
+        return False
+    user_ok = hmac.compare_digest(auth.username.encode(), b"admin")
+    pass_ok = hmac.compare_digest(auth.password.encode(), password.encode())
+    return user_ok and pass_ok
+
+@app.before_request
+def guards():
+    if request.method == "POST" and request.path in _RATE_PATHS and _rate_limit_exceeded():
+        response = jsonify({"error": "Too many requests. Please wait a moment and try again."})
+        response.status_code = 429
+        response.headers["Retry-After"] = "60"
+        return response
+    if request.path in _ADMIN_PATHS and not _admin_ok():
+        return Response("Admin login required.", 401, {"WWW-Authenticate": 'Basic realm="Admin"'})
+    return None
+
+@app.after_request
+def security_headers(response):
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    return response
+
+# ---------------------------------------------------------------------------
+# Security check
+# ---------------------------------------------------------------------------
+def run_security_check(message):
+    """Classify one message and turn the result into a decision.
+    Returns (label, score 0..1, decision, reason). Raises RuntimeError if the model is not available."""
+    if MODEL is None:
+        raise RuntimeError("model unavailable")
+    prediction = classify_message(message, MODEL)
+    result = make_decision(prediction)
+    result = apply_code_guard(message, result)
+    return result["label"], result["risk_score"] / 100.0, result["decision"], result.get("reason", "")
+
+def process_message(payload):
+    if not isinstance(payload, dict):
+        return None, (jsonify({"error": "Request body must be a JSON object."}), 400)
+
+    message = payload.get("message")
+    error = validate_message(message)
+    if error:
+        return None, (jsonify({"error": error}), 400)
+
+    try:
+        label, score, decision, reason = run_security_check(message)
+    except RuntimeError:
+        # Fail closed: if the model cannot run, do not pretend the message is safe.
+        return None, (jsonify({"error": "The security model is not available. Please try again later."}), 503)
+    except ValueError as exc:
+        return None, (jsonify({"error": str(exc)}), 400)
+
+    log_decision(message=message, label=label, score=score, decision=decision)
+    try:
+        explanation = explain_message(message, MODEL)
+    except Exception:
+        explanation = {}
+    return {
+        "message": message[:MAX_MESSAGE_LENGTH],
+        "label": label,
+        "score": round(score, 4),
+        "decision": decision,
+        "reason": reason,
+        "explanation": explanation,
+    }, None
+
+# ---- Page routes (HTML pages from the frontend) ----
+@app.get("/")
+def home():
+    return render_template("home.html")
+
+@app.get("/chat")
+def chat_page():
+    return render_template("chat.html")
+
+@app.get("/dashboard")
+def dashboard_page():
+    return render_template("dashboard.html")
+
+@app.get("/tests")
+def tests_page():
+    return render_template("tests.html")
+
+# The old JSON status page moved here so test_api.py can still check it.
+@app.get("/api/status")
+def status():
+    return jsonify({
+        "project": "Chatbot Security API",
+        "status": "running",
+        "endpoints": ["/api/chat", "/api/check", "/api/feedback", "/api/stats",
+                      "/api/evaluation", "/api/run-tests"]
+    })
+
+@app.post("/api/chat")
+def chat():
+    result, error_response = process_message(request.get_json(silent=True))
+    if error_response:
+        return error_response
+
+    output_check = {"ok": True, "findings": []}
+    if result["decision"] == "block":
+        reply = BLOCKED_REPLY            # a blocked message never reaches the chatbot
+    else:
+        raw_reply = generate_reply(result["message"], result["decision"])
+        checked = check_reply(raw_reply, canary=CANARY)
+        reply = checked["text"]
+        output_check = {"ok": checked["ok"], "findings": checked["findings"]}
+    return jsonify({
+        "reply": reply,
+        "security": result,
+        "output_check": output_check,
+    }), 200
+
+@app.post("/api/check")
+def check():
+    result, error_response = process_message(request.get_json(silent=True))
+    if error_response:
+        return error_response
+    return jsonify(result), 200
+
+@app.post("/api/feedback")
+def feedback():
+    """Save a 'this was a mistake' report so the team can add it to the training data later."""
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "Request body must be a JSON object."}), 400
+    message = payload.get("message")
+    error = validate_message(message)
+    if error:
+        return jsonify({"error": error}), 400
+    predicted = payload.get("predicted_label")
+    decision = payload.get("decision")
+    kind = payload.get("kind")
+    correct = payload.get("correct_label") or ""
+    if predicted not in ALLOWED_LABELS:
+        return jsonify({"error": "Unknown predicted label."}), 400
+    if decision not in {"allow", "flag", "block"}:
+        return jsonify({"error": "Unknown decision."}), 400
+    if kind not in FEEDBACK_KINDS:
+        return jsonify({"error": "Unknown feedback type."}), 400
+    if correct and correct not in ALLOWED_LABELS:
+        return jsonify({"error": "Unknown correct label."}), 400
+    if kind == "wrong_label" and not correct:
+        return jsonify({"error": "Please give the correct label."}), 400
+    log_feedback(message, predicted, decision, kind, correct)
+    return jsonify({"ok": True}), 201
+
+def _csv_safe(value):
+    """Stop spreadsheet programs from running a cell that starts with = + - @."""
+    text = "" if value is None else str(value)
+    return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
+
+@app.get("/api/feedback/export")
+def feedback_export():
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(["text", "predicted_label", "decision", "kind", "correct_label", "created_at"])
+    for row in get_feedback():
+        writer.writerow([_csv_safe(row["message"]), row["predicted_label"], row["decision"],
+                         row["kind"], row["correct_label"], row["created_at"]])
+    return Response(buffer.getvalue(), mimetype="text/csv",
+                    headers={"Content-Disposition": "attachment; filename=feedback.csv"})
+
+@app.get("/api/stats")
+def stats():
+    return jsonify(get_stats()), 200
+
+@app.get("/api/recent")
+def recent():
+    return jsonify({"items": get_recent(10)}), 200
+
+@app.get("/api/evaluation")
+def evaluation():
+    folder = os.path.join(os.path.dirname(__file__), "reports")
+    for name in ("evaluation.json", "metrics.json"):      # metrics.json is written by evaluate_model.py
+        path = os.path.join(folder, name)
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as file:
+                return jsonify({"available": True, "results": json.load(file)}), 200
+    return jsonify({
+        "available": False,
+        "message": "Model evaluation results have not been added yet. Run evaluate_model.py first."
+    }), 200
+
+@app.post("/api/run-tests")
+def run_tests():
+    """Run Joel's held-out test messages (reports/test_split.csv, 20% never used for training)
+    through the real classifier and return one result per message. Local demo only."""
+    path = os.path.join(os.path.dirname(__file__), "reports", "test_split.csv")
+    if not os.path.exists(path):
+        return jsonify({"error": "reports/test_split.csv not found. Run train_model.py first."}), 404
+    results = []
+    with open(path, newline="", encoding="utf-8") as file:
+        for row in csv.DictReader(file):
+            try:
+                label, score, decision, reason = run_security_check(row["text"])
+            except RuntimeError:
+                return jsonify({"error": "The security model is not available."}), 503
+            results.append({
+                "message": row["text"][:200],
+                "expected": row["label"],
+                "predicted": label,
+                "score": round(score, 4),
+                "decision": decision,
+            })
+    return jsonify({"results": results}), 200
+
+if __name__ == "__main__":
+    app.run(host="127.0.0.1", port=5000, debug=False)
